@@ -19,3 +19,13 @@ dialog{width:min(440px,calc(100% - 24px));padding:0;border:1px solid #41504f;bor
 @media(max-width:680px){.mobile-review{display:flex;margin-top:11px;width:100%;justify-content:space-between}.product-grid{max-height:505px}.footer-links{flex-direction:column;gap:5px;align-items:flex-end}.filters select{padding-inline:9px}.nav nav{flex:none}}
 
 .sandbox-banner{padding:11px 14px;margin:15px 0 0;border-radius:9px;border:1px solid #74613e;background:#352d1c;color:#ffdfa1;font-size:13px}.pb-icon{font-weight:900;color:#bded69}.wallet select{margin-bottom:8px}.wallet .hint{color:var(--muted);font-size:12px;margin:5px 0}
+
+/* V5: descrição, sessão persistente e histórico */
+.product-description{font-size:.83rem;color:var(--muted,#a4afb2);line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;overflow:hidden}
+.remember{display:flex!important;align-items:center;gap:.65rem;font-weight:400;font-size:.87rem;color:var(--muted,#a4afb2);margin:4px 0 9px}
+.remember input{width:auto!important;accent-color:var(--a);flex-shrink:0}
+.account-actions,.pagination,.order-tools{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.order-tools{margin:18px 0 12px;justify-content:space-between}
+.order-tools select{width:auto;max-width:100%}.pagination{justify-content:center;margin-top:18px}
+.product-name,.order h3{overflow-wrap:anywhere}
+@media(max-width:560px){.account-actions{width:100%;justify-content:flex-start}.account-actions button{flex:1}.order-tools{align-items:stretch}.order-tools select{width:100%}.pagination{gap:6px}.pagination button{padding:8px 12px}}
