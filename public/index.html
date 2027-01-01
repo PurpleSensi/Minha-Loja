@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#101517"><title>Minha Loja</title>
+<link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script>
+</head>
+<body>
+<header class="site-header"><div class="shell nav">
+<a class="brand" href="/" aria-label="Página inicial"><span class="brand-mark" aria-hidden="true">◈</span><span id="name">Minha Loja</span></a>
+<nav aria-label="Navegação principal"><a class="nav-link" href="#catalogo">Loja</a><a id="contact" class="nav-link" hidden target="_blank" rel="noopener noreferrer">Atendimento</a><button id="ordersNav" class="ghost" hidden>Meus pedidos</button><button id="loginOpen" class="outline">Entrar <span aria-hidden="true">↗</span></button><button id="out" class="ghost" hidden>Sair</button></nav>
+</div></header>
+<main class="shell"><p id="sandboxBanner" class="sandbox-banner" hidden>Ambiente de teste PagBank — nenhum pagamento real é processado. Use apenas dados e produtos de teste.</p>
+<section class="hero">
+<div class="hero-copy"><p class="eyebrow"><span class="live-dot"></span> LOJA DIGITAL</p><h1>Escolha seu produto.<br><span>Receba online.</span></h1><p>Confira as categorias disponíveis, finalize a compra com os meios de pagamento disponíveis e acesse seus pedidos em um só lugar.</p><a class="hero-link" href="#catalogo">Explorar catálogo <span aria-hidden="true">↓</span></a></div>
+<div class="hero-art" aria-hidden="true"><div class="art-grid"></div><div class="art-ring ring2"></div><div class="art-ring"></div><div class="art-diamond"><div class="art-core">◈</div></div></div>
+</section>
+<div class="service-strip"><div><span class="service-icon">↯</span><span><strong>Pagamento online</strong><small>Meios disponíveis no checkout</small></span></div><div><span class="service-icon">↓</span><span><strong>Entrega digital</strong><small>Após confirmação</small></span></div><div><span class="service-icon">◎</span><span><strong>Área do cliente</strong><small>Acompanhe seus pedidos</small></span></div></div>
+<section class="store" id="catalogo">
+<div class="store-main">
+<div class="section-heading"><div><p class="eyebrow">CATÁLOGO</p><h2>Produtos disponíveis</h2></div><span class="count" id="count">Carregando…</span></div>
+<div class="filters"><label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Buscar produtos..." aria-label="Buscar produtos" autocomplete="off"></label><select id="category" aria-label="Filtrar por categoria"><option value="">Categorias</option></select></div>
+<div id="products" class="product-grid" aria-live="polite"><div class="empty">Carregando catálogo…</div></div>
+<a id="reviewOrder" href="#checkout" class="outline mobile-review" hidden>Ver pedido <span id="reviewTotal"></span> →</a>
+</div>
+<aside id="checkout" class="checkout" aria-label="Resumo do pedido">
+<div class="checkout-title"><span class="checkout-icon">▤</span><div><h2>Seu pedido</h2><p>Confira antes de continuar</p></div></div>
+<div class="selected-box"><small>Produto selecionado</small><strong id="selectedName">Selecione um produto</strong><span id="selectedCategory">Explore o catálogo ao lado.</span></div>
+<fieldset class="methods"><legend>Forma de pagamento</legend>
+<label id="methodPB" class="method" hidden><input type="radio" name="method" value="pagbank"><span class="payment-icon pb-icon">P</span><span><strong>PagBank</strong><small id="pbMethods">Pagamento no checkout do PagBank</small></span></label>
+<label id="methodMP" class="method" hidden><input type="radio" name="method" value="pix"><span class="payment-icon">◇</span><span><strong>PIX · Mercado Pago</strong><small>Pagamento instantâneo</small></span></label>
+<label class="method"><input type="radio" name="method" value="saldo" checked><span class="payment-icon">▣</span><span><strong>Saldo da carteira</strong><small>Use seu saldo disponível</small></span></label></fieldset>
+<div class="total-row"><span>Total a pagar</span><strong id="total">—</strong></div>
+<button class="primary full" id="go" disabled>Continuar para pagamento <span aria-hidden="true">→</span></button>
+<p class="checkout-note">O produto fica disponível em Meus pedidos após a confirmação do pagamento.</p>
+</aside>
+</section>
+<section id="me" class="account panel" hidden><div class="section-heading"><div><p class="eyebrow">SUA CONTA</p><h2>Meus pedidos</h2></div><button id="refresh" class="outline">Atualizar</button></div><div class="wallet"><div><small>Saldo disponível</small><strong id="bal">R$ 0,00</strong></div><form id="recharge"><label for="rec">Recarregar com PIX</label><select id="rechargeMethod" aria-label="Provedor da recarga"></select><p id="rechargeUnavailable" class="hint" hidden>Nenhum provedor PIX disponível para recargas.</p><div class="inline-form"><input id="rec" name="amount" type="number" min="1" max="10000" step=".01" placeholder="R$ 10,00" required><button class="primary">Recarregar</button></div></form></div><div id="orders" class="orders"></div></section>
+<section class="how"><h2>Como funciona</h2><div class="how-grid"><article><span class="how-icon">01</span><h3>Escolha o produto</h3><p>Encontre a categoria desejada e selecione o produto no catálogo.</p></article><article><span class="how-icon">02</span><h3>Confirme o pagamento</h3><p>Escolha um dos meios habilitados ou use sua carteira.</p></article><article><span class="how-icon">03</span><h3>Acesse sua compra</h3><p>Abra Meus pedidos para receber o link ou baixar o arquivo liberado.</p></article></div></section>
+<section class="faq"><h2>Precisa de ajuda?</h2><details><summary>Como recebo o produto?</summary><p>Após a confirmação do pagamento, acesse Meus pedidos com a mesma conta utilizada na compra. O link ou arquivo estará disponível nessa área.</p></details><details><summary>Quais são as formas de pagamento?</summary><p>Os meios de pagamento disponíveis aparecem no resumo do pedido. Quando habilitado, o PagBank oferece pagamento em seu próprio checkout.</p></details><details><summary>O pagamento ainda está pendente. O que faço?</summary><p>Aguarde a confirmação e atualize Meus pedidos. Não efetue outro pagamento sem conferir o status do primeiro.</p></details></section>
+</main>
+<footer><div class="shell footer-inner"><div><strong id="footerName">Minha Loja</strong><small>Loja de produtos digitais.</small></div><div class="footer-links"><a id="footerContact" hidden target="_blank" rel="noopener noreferrer">Atendimento</a><a href="#catalogo">Voltar ao catálogo ↑</a></div></div></footer>
+<dialog id="authDialog"><form id="authForm" class="dialog-body"><div class="dialog-head"><div><h2 id="authTitle">Entrar na sua conta</h2><p id="authText">Acompanhe suas compras e seus pedidos.</p></div><button type="button" id="closeAuth" class="ghost close" aria-label="Fechar">×</button></div><div class="auth-tabs"><button type="button" class="active" data-mode="login">Entrar</button><button type="button" data-mode="register">Criar conta</button></div><label for="email">E-mail</label><input id="email" type="email" autocomplete="email" required maxlength="254" placeholder="seu@email.com"><label for="pass">Senha</label><input id="pass" type="password" autocomplete="current-password" required minlength="8" maxlength="256" placeholder="Sua senha"><p id="authError" class="error" role="alert" hidden></p><button id="authSubmit" class="primary full">Entrar</button></form></dialog>
+<div id="toast" class="toast" role="status" hidden></div>
+</body></html>

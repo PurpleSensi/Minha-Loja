@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: minha-loja-v4
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "24.x"
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: APP_SECRET
+        generateValue: true
+      - key: PAGBANK_ENV
+        value: sandbox
+      - key: PAGBANK_METHODS
+        value: PIX,CREDIT_CARD,BOLETO
+      - key: PAYMENTS_LIVE_ENABLED
+        value: "false"
+      - key: FILES_STORAGE
+        value: postgres
