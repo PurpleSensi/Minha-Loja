@@ -2,6 +2,7 @@ import express from 'express';
 import { openDatabase } from './db.js';
 import { uploadLimit, saveFile, storedFile, downloadFile } from './storage.js';
 import crypto from 'node:crypto';
+import {authSystem,hmac,same,hashPass} from './auth.js';
 import path from 'node:path';
 import * as pb from './pagbank.js';
 
@@ -22,22 +23,7 @@ const paymentState=async()=>({
   sandbox:pb.sandbox
 });
 
-const hmac = s => crypto.createHmac('sha256', E.APP_SECRET).update(s).digest('base64url');
-const same = (a, b) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && crypto.timingSafeEqual(x, y); };
-const hashPass = (p, salt = crypto.randomBytes(16).toString('hex')) => salt + ':' + crypto.scryptSync(p, salt, 32).toString('hex');
-// Separate admin signatures; rotating ADMIN_PASSWORD revokes old admin sessions.
-const tokenMac = (b, admin) => hmac((pb.sandbox?'pagbank-sandbox:':'')+(admin ? 'admin:' + hmac(E.ADMIN_PASSWORD) + ':' : 'customer:') + b);
-const sign = o => { const b = Buffer.from(JSON.stringify({ ...o, exp: Date.now() + (o.admin ? 2 : 24) * 3600000 })).toString('base64url'); return b + '.' + tokenMac(b, !!o.admin); };
-function auth(admin) {
-  return (req, res, next) => {
-    const m = /^Bearer ([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(req.headers.authorization || '');
-    if (!m || !same(m[2], tokenMac(m[1], admin))) return res.status(401).json({ error: 'Entre na sua conta' });
-    try { req.user = JSON.parse(Buffer.from(m[1], 'base64url').toString('utf8')); } catch { return res.status(401).json({ error: 'Sessão inválida' }); }
-    if (!req.user || !Number.isFinite(req.user.exp) || req.user.exp <= Date.now() || !!req.user.admin !== admin || (!admin && !Number.isInteger(req.user.id)))
-      return res.status(401).json({ error: 'Sessão inválida, entre novamente' });
-    next();
-  };
-}
+const {auth,issue,revoke,limit}=authSystem(db,pb.sandbox);
 const fail = (status, msg) => { throw Object.assign(new Error(msg), { status }); };
 
 const app = express();
@@ -54,62 +40,77 @@ app.use((req,res,next) => {
   next();
 });
 app.post('/api/pagbank/webhook', express.raw({type:()=>true,limit:'100kb'}), pagbankWebhook);
+// APIs privadas usam cookies HttpOnly. Uma requisição não segura precisa de um cabeçalho
+// de mesma origem; o navegador não pode enviar este cabeçalho fora da origem sem CORS.
+app.use('/api',(req,res,next)=>{
+  if(['GET','HEAD','OPTIONS'].includes(req.method)||req.path==='/webhook')return next();
+  if(req.get('X-Loja-Request')!=='1'||req.get('Sec-Fetch-Site')==='cross-site')return res.status(403).json({error:'Origem da operação não autorizada'});
+  const origin=req.get('Origin');
+  const expected=[pb.baseUrl,E.RENDER_EXTERNAL_URL,req.protocol+'://'+req.get('host')].filter(Boolean);
+  if(origin&&!expected.includes(origin))return res.status(403).json({error:'Origem da operação não autorizada'});
+  next();
+});
 app.use(express.json({limit:'100kb'}));
 app.get(['/gestao','/gestao/'], (req,res) => {
   res.set({'X-Robots-Tag':'noindex, nofollow','Cache-Control':'no-store'});
   res.sendFile(path.resolve('private/admin.html'));
 });
-app.get('/gestao.js', (req,res) => res.sendFile(path.resolve('private/admin.js')));
-app.get('/gestao.css', (req,res) => res.sendFile(path.resolve('private/admin.css')));
-app.use(express.static('public'));
+app.get('/gestao.js', (req,res) => {res.set('Cache-Control','no-cache');res.sendFile(path.resolve('private/admin.js'));});
+app.get('/gestao.css', (req,res) => {res.set('Cache-Control','no-cache');res.sendFile(path.resolve('private/admin.css'));});
+app.use(express.static('public',{setHeaders(res,file){if(/\.(?:html|js|css)$/.test(file))res.set('Cache-Control','no-cache');}}));
 
-const tries = new Map();
-setInterval(() => tries.clear(), 15 * 60e3).unref();
-function limit(req, res, next) {
-  const n = (tries.get(req.ip) || 0) + 1; tries.set(req.ip, n);
-  n > 30 ? res.status(429).json({ error: 'Muitas tentativas, aguarde' }) : next();
-}
-app.post('/api/register', limit, async (req, res) => {
+app.post('/api/register', limit('register',15), async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase(), pass = String(req.body?.password || '');
   if (!/^\S+@\S+\.\S+$/.test(email) || email.length > 254 || pass.length < 8 || pass.length > 256) fail(400, 'Informe um e-mail válido e uma senha de 8 a 256 caracteres');
   if (email === E.ADMIN_EMAIL.trim().toLowerCase()) fail(400, 'E-mail indisponível');
   if (await one('SELECT 1 FROM users WHERE email=?', email)) fail(400, 'E-mail já cadastrado');
-  const r = await run('INSERT INTO users(email,pass) VALUES(?,?) ON CONFLICT(email) DO NOTHING RETURNING id', email, hashPass(pass));
+  const r = await run('INSERT INTO users(email,pass) VALUES(?,?) ON CONFLICT(email) DO NOTHING RETURNING id', email, await hashPass(pass));
   if(!r.lastInsertRowid) fail(400,'E-mail já cadastrado');
-  res.json({ token: sign({ id: Number(r.lastInsertRowid) }) });
+  await issue(req,res,{id:Number(r.lastInsertRowid),remember:req.body?.remember!==false});
+  res.json({ok:true});
 });
-app.post('/api/login', limit, async (req, res) => {
+app.post('/api/login', limit('login',30), async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase(), pass = String(req.body?.password || '');
   if (email === E.ADMIN_EMAIL.trim().toLowerCase() || email.length > 254 || pass.length > 256) fail(401, 'E-mail ou senha incorretos');
   const u = await one('SELECT * FROM users WHERE email=?', email);
-  if (!u || !same(hashPass(pass, u.pass.split(':')[0]), u.pass)) fail(401, 'E-mail ou senha incorretos');
-  res.json({ token: sign({ id: u.id }) });
+  const hash=await hashPass(pass,u?.pass?.split(':')[0]||'1d5d80413342f8f63914df2573970638');
+  if (!u || !same(hash,u.pass)) fail(401, 'E-mail ou senha incorretos');
+  await issue(req,res,{id:u.id,remember:req.body?.remember!==false});
+  res.json({ok:true});
 });
 
-const adminTries = new Map();
-setInterval(() => adminTries.clear(), 15 * 60e3).unref();
-app.post('/api/admin/login', (req,res) => {
-  const count = (adminTries.get(req.ip) || 0) + 1;
-  adminTries.set(req.ip,count);
-  if (count > 10) fail(429,'Muitas tentativas. Aguarde 15 minutos.');
-  const email = String(req.body?.email || '').trim().toLowerCase(), pass = String(req.body?.password || '');
-  if (email !== E.ADMIN_EMAIL.trim().toLowerCase() || pass.length > 256 || !same(hmac(pass), hmac(E.ADMIN_PASSWORD))) fail(401,'Credenciais inválidas');
-  adminTries.delete(req.ip);
-  res.json({token: sign({admin:true})});
+app.post('/api/admin/login',limit('admin',12),async(req,res)=>{
+  const email=String(req.body?.email||'').trim().toLowerCase(),pass=String(req.body?.password||'');
+  if(email!==E.ADMIN_EMAIL.trim().toLowerCase()||pass.length>256||!same(hmac(pass),hmac(E.ADMIN_PASSWORD)))fail(401,'Credenciais inválidas');
+  await issue(req,res,{admin:true,remember:req.body?.remember===true});res.json({ok:true});
+});
+app.post('/api/logout',async(req,res)=>{await revoke(req,res,false);res.json({ok:true});});
+app.post('/api/admin/logout',async(req,res)=>{await revoke(req,res,true);res.json({ok:true});});
+app.put('/api/account/password',auth(false),limit('pass',12),async(req,res)=>{
+  const old=String(req.body?.current||''),password=String(req.body?.password||'');
+  if(old.length>256||password.length<10||password.length>256||old===password)fail(400,'Use uma nova senha de 10 a 256 caracteres.');
+  const u=await one('SELECT pass FROM users WHERE id=?',req.user.id);
+  if(!u||!same(await hashPass(old,u.pass.split(':')[0]),u.pass))fail(401,'Senha atual incorreta.');
+  const hashed=await hashPass(password);
+  await db.transaction(async tx=>{
+    if(!(await tx.run('UPDATE users SET pass=? WHERE id=? AND pass=?',hashed,req.user.id,u.pass)).changes)fail(409,'A senha já foi alterada.');
+    await tx.run('DELETE FROM sessions WHERE user_id=?',req.user.id);
+  });
+  await issue(req,res,{id:req.user.id,remember:req.user.remember});res.json({ok:true});
 });
 
 // O banco já foi inicializado antes de o servidor começar a escutar.
 app.get('/health',(req,res)=>res.json({ok:true}));
 app.get('/api/store', async (req, res) => res.json({
-  settings: Object.fromEntries((await all('SELECT k,v FROM settings')).map(r => [r.k, r.v])),
+  settings: Object.fromEntries((await all("SELECT k,v FROM settings WHERE k IN ('name','contact','color','terms','privacy','description')")).map(r => [r.k, r.v])),
   payments: await paymentState(),
-  products: await all('SELECT id,name,category,price FROM products WHERE active=1 ORDER BY category,name')
+  products: await all('SELECT id,name,category,price,description FROM products WHERE active=1 ORDER BY category,name,id LIMIT 3000')
 }));
 
 async function mp(url, body, key) {
   if (!mpConfigured) fail(503, 'Mercado Pago ainda não configurado');
   const r = await fetch(MP + url, { method: body ? 'POST' : 'GET', signal: AbortSignal.timeout(15000),
-    headers: { Authorization: `Bearer ${E.MP_ACCESS_TOKEN}`, 'Content-Type': 'application/json', ...(key && { 'X-Idempotency-Key': key }) },
+    redirect:'error', headers: { Authorization: `Bearer ${E.MP_ACCESS_TOKEN}`, 'Content-Type': 'application/json', ...(key && { 'X-Idempotency-Key': key }) },
     body: body && JSON.stringify(body) });
   if (!r.ok) { console.error('Mercado Pago', r.status); fail(502, 'Falha no Mercado Pago, tente de novo'); }
   return r.json();
@@ -119,7 +120,7 @@ async function sync(mpId) {
   const p = await mp('/v1/payments/' + encodeURIComponent(mpId));
   const o = await one('SELECT * FROM orders WHERE mp_id=?', String(p.id));
   if (!o || p.external_reference !== o.mp_ref) return;
-  if (p.status === 'approved' && Math.round(p.transaction_amount * 100) === o.amount) {
+  if (p.status === 'approved' && p.currency_id==='BRL' && Math.round(p.transaction_amount * 100) === o.amount) {
     await db.transaction(async tx=>{
       if ((await tx.run("UPDATE orders SET status='paid' WHERE id=? AND status='pending'",o.id)).changes && !o.product_id)
         await tx.run('UPDATE users SET balance=balance+? WHERE id=?',o.amount,o.user_id);
@@ -127,28 +128,44 @@ async function sync(mpId) {
   } else if (['cancelled','rejected'].includes(p.status)) await run("UPDATE orders SET status='cancelled' WHERE id=? AND status='pending'",o.id);
 }
 
-app.post('/api/orders', auth(false), async (req, res) => {
-  const { productId, method, recharge } = req.body || {};
+app.post('/api/orders',auth(false),limit('order',60),async (req, res) => {
+  const {productId,method,recharge}=req.body||{};
+  const key=String(req.body?.requestId||crypto.randomUUID());
+  if(!/^[a-z0-9-]{16,80}$/i.test(key))fail(400,'Identificador de pedido inválido.');
+  if(productId!==undefined&&(!Number.isSafeInteger(Number(productId))||Number(productId)<1||Number(productId)>2147483647))fail(400,'Produto inválido.');
+  if(productId!==undefined&&recharge!==undefined)fail(400,'Escolha produto ou recarga.');
   const user = await one('SELECT * FROM users WHERE id=?', req.user.id);
   if (!user) fail(401, 'Conta não encontrada');
   const p = productId ? await one('SELECT * FROM products WHERE id=? AND active=1', Number(productId)) : null;
   if (productId && !p) fail(404, 'Produto indisponível');
+  if(p?.type==='link'&&ownLink(p.content))fail(409,'Este produto precisa de um link de entrega válido. Contate a loja.');
   const amount = p ? p.price : Math.round(Number(recharge) * 100);
   if (!Number.isInteger(amount) || amount < 100 || amount > 1000000) fail(400, 'Valor deve ficar entre R$ 1 e R$ 10.000');
   if (!['pix','pagbank','saldo'].includes(method) || (method === 'saldo' && !p)) fail(400, 'Forma de pagamento inválida');
   if (method==='pix'&&!(await paymentState()).mercadopago) fail(503,'Mercado Pago não está disponível.');
   if (method==='pagbank'&&(!(await paymentState()).pagbank||(!p&&!pb.accepted.includes('PIX')))) fail(503,'PagBank não está disponível para esta operação.');
-  const insert = async (status,executor=db) => (await executor.run('INSERT INTO orders(user_id,product_id,title,amount,method,status,type,content) VALUES(?,?,?,?,?,?,?,?) RETURNING id',
-    user.id,p?.id??null,p?.name??'Recarga de saldo',amount,method,status,p?.type??null,p?.content??null)).lastInsertRowid;
-  if (method === 'saldo') {
-    await db.transaction(async tx=>{
-      if (!(await tx.run('UPDATE users SET balance=balance-? WHERE id=? AND balance>=?',amount,user.id,amount)).changes) fail(400,'Saldo insuficiente');
-      await insert('paid',tx);
-    });
-    return res.json({ok:true});
+  const existing=async(executor=db)=>executor.one('SELECT id,method,product_id,amount,status,pb_url,pb_checkout,mp_id FROM orders WHERE user_id=? AND request_key=?',user.id,key);
+  function prior(o){
+    if(!o||o.method!==method||o.amount!==amount||(o.product_id??null)!==(p?.id??null))fail(409,'Pedido já utilizado com outros dados.');
+    if(o.status==='cancelled')fail(409,'Pedido cancelado. Inicie outro pedido.');
+    if(o.status==='pending'&&o.method==='pagbank'&&!o.pb_checkout)fail(409,'Pedido ainda está sendo criado. Confira Meus pedidos e aguarde.');
+    if(o.status==='pending'&&o.method==='pix'&&!o.mp_id)fail(409,'Pedido ainda está sendo criado. Confira Meus pedidos e aguarde.');
+    return {ok:true,orderId:o.id,...(o.status==='pending'&&pb.isPaymentUrl(o.pb_url)?{checkoutUrl:o.pb_url}:{})};
   }
-  if (method==='pagbank'){
-    const id=Number(await insert('pending')),reference='loja-'+crypto.randomUUID();
+  const prev=await existing();if(prev)return res.json(prior(prev));
+  const insert=async(status,executor=db)=>(await executor.run('INSERT INTO orders(user_id,product_id,title,amount,method,status,type,content,request_key) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,request_key) DO NOTHING RETURNING id',
+     user.id,p?.id??null,p?.name??'Recarga de saldo',amount,method,status,p?.type??null,p?.content??null,key)).lastInsertRowid;
+  if(method==='saldo'){
+    const result=await db.transaction(async tx=>{
+      const id=await insert('paid',tx);if(!id)return prior(await existing(tx));
+      if(!(await tx.run('UPDATE users SET balance=balance-? WHERE id=? AND balance>=?',amount,user.id,amount)).changes)fail(400,'Saldo insuficiente');
+      return {ok:true,orderId:id};
+    });
+    return res.json(result);
+  }
+  const id=await insert('pending');if(!id)return res.json(prior(await existing()));
+  if(method==='pagbank'){
+    const reference='loja-'+crypto.randomUUID();
     await run('UPDATE orders SET pb_ref=?,pb_environment=? WHERE id=?',reference,pb.environment,id);
     try{
       const checkout=await pb.createCheckout({reference,title:p?.name??'Recarga de saldo',amount,recharge:!p});
@@ -156,7 +173,6 @@ app.post('/api/orders', auth(false), async (req, res) => {
       return res.json({ok:true,checkoutUrl:checkout.url,orderId:id});
     }catch(e){await run("UPDATE orders SET status='cancelled' WHERE id=? AND pb_checkout IS NULL",id);throw e;}
   }
-  const id = Number(await insert('pending'));
   const reference='pedido-'+id+'-'+crypto.randomUUID();
   await run('UPDATE orders SET mp_ref=? WHERE id=?',reference,id);
   let pay;
@@ -164,9 +180,10 @@ app.post('/api/orders', auth(false), async (req, res) => {
     payer: { email: user.email }, external_reference: reference,
     ...(pb.baseUrl && { notification_url: pb.baseUrl + '/api/webhook' }) }, crypto.randomUUID()); }
   catch (e) { await run("UPDATE orders SET status='cancelled' WHERE id=?", id); throw e; }
-  const t = pay.point_of_interaction.transaction_data;
+  const t=pay?.point_of_interaction?.transaction_data;
+  if(!pay?.id||!t?.qr_code)fail(502,'Resposta PIX inválida. Consulte Meus pedidos antes de tentar novamente.');
   await run('UPDATE orders SET mp_id=?,qr=?,qr_img=? WHERE id=?', String(pay.id), t.qr_code, t.qr_code_base64, id);
-  res.json({ ok: true });
+  res.json({ok:true,orderId:id});
 });
 
 app.post('/api/webhook', async (req, res) => {
@@ -234,40 +251,74 @@ async function pagbankWebhook(req,res){
   else if(event.id===o.pb_checkout)await syncPBCheckout(o);
   res.sendStatus(200);
 }
-const checked = new Map();
-app.get('/api/me', auth(false), async (req, res) => {
-  // reserva caso o webhook falhe: consulta os pendentes no máximo a cada 20 s
-  for (const o of await all("SELECT id,mp_id FROM orders WHERE user_id=? AND status='pending' AND mp_id IS NOT NULL ORDER BY id DESC LIMIT 5", req.user.id))
-    if (Date.now() - (checked.get(o.id) || 0) > 20000) { checked.set(o.id, Date.now()); await sync(o.mp_id).catch(e => console.error(e.message)); }
-  if(pb.configured)for(const o of await all("SELECT * FROM orders WHERE user_id=? AND method='pagbank' AND status='pending' AND pb_checkout IS NOT NULL ORDER BY id DESC LIMIT 5",req.user.id)){
-    const k='pb:'+o.id;
-    if(Date.now()-(checked.get(k)||0)>30000){checked.set(k,Date.now());await syncPBCheckout(o).catch(e=>console.error('Consulta PagBank:',e.message));}
-  }
-  const u = await one('SELECT email,balance FROM users WHERE id=?', req.user.id);
-  if (!u) fail(401, 'Conta não encontrada');
-  const orders = (await all('SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 50', req.user.id)).map(o => ({
-    id: o.id, title: o.title, amount: o.amount, status: o.status, method:o.method,
-    ...(o.status === 'pending' && { qr: o.qr, qr_img: o.qr_img, checkoutUrl:o.method==='pagbank'&&pb.isPaymentUrl(o.pb_url)?o.pb_url:undefined }),
-    ...(o.status === 'paid' && o.type && { type: o.type, link: o.type === 'link' ? o.content : undefined }) }));
-  res.json({ ...u, orders });
+const checked=new Map();
+async function checkOrder(o){
+  if(o.status!=='pending')return;
+  if(o.method==='pagbank'&&pb.configured&&o.pb_checkout)return syncPBCheckout(o);
+  if(o.method==='pix'&&mpConfigured&&o.mp_id)return sync(o.mp_id);
+}
+function pageNumber(v){const p=Number(v??1);return Number.isSafeInteger(p)&&p>0&&p<100000?p:1;}
+function validId(v){const id=Number(v);if(!Number.isSafeInteger(id)||id<1||id>2147483647)fail(400,'Identificador inválido.');return id;}
+app.get('/api/me',auth(false),async(req,res)=>{
+  const u=await one('SELECT email,balance FROM users WHERE id=?',req.user.id);
+  if(!u)fail(401,'Conta não encontrada');
+  const now=Date.now();
+  if(checked.size>5000)for(const [k,t] of checked)if(now-t>300000)checked.delete(k);
+  if(checked.size>10000)checked.clear();
+  const pending=await all("SELECT * FROM orders WHERE user_id=? AND status='pending' AND (mp_id IS NOT NULL OR pb_checkout IS NOT NULL) ORDER BY id DESC LIMIT 5",req.user.id);
+  await Promise.all(pending.filter(o=>{if(now-(checked.get(o.id)||0)<30000)return false;checked.set(o.id,now);return true;}).map(o=>checkOrder(o).catch(e=>console.error('Consulta pagamento:',e.status||e.name))));
+  const page=pageNumber(req.query.page),size=20,filter=['paid','pending','cancelled'].includes(req.query.status)?req.query.status:null;
+  const where='user_id=?'+(filter?' AND status=?':''),args=filter?[req.user.id,filter]:[req.user.id];
+  const total=Number((await one('SELECT COUNT(*) AS n FROM orders WHERE '+where,...args)).n);
+  const orders=(await all('SELECT * FROM orders WHERE '+where+' ORDER BY id DESC LIMIT ? OFFSET ?',...args,size,(page-1)*size)).map(o=>({
+    id:o.id,title:o.title,amount:o.amount,status:o.status,method:o.method,created:o.created,
+    ...(o.status==='pending'&&{qr:o.qr,qr_img:o.qr_img,checkoutUrl:o.method==='pagbank'&&pb.isPaymentUrl(o.pb_url)?o.pb_url:undefined}),
+    ...(o.status==='paid'&&o.type&&{type:o.type,link:o.type==='link'?o.content:undefined})
+  }));
+  const pendingCount=Number((await one("SELECT COUNT(*) AS n FROM orders WHERE user_id=? AND status='pending'",req.user.id)).n);
+  const updated=await one('SELECT email,balance FROM users WHERE id=?',req.user.id);
+  res.json({...updated,orders,page,pages:Math.max(1,Math.ceil(total/size)),pendingCount});
 });
 app.get('/api/download/:id', auth(false), async (req, res) => {
-  const o = await one("SELECT content FROM orders WHERE id=? AND user_id=? AND status='paid' AND type='file'", Number(req.params.id), req.user.id);
+  const o = await one("SELECT content FROM orders WHERE id=? AND user_id=? AND status='paid' AND type='file'", validId(req.params.id), req.user.id);
   if (!o) fail(404, 'Arquivo não disponível');
   const f = JSON.parse(o.content);
   await downloadFile(db,f,res);
 });
 
-app.get('/api/admin', auth(true), async (req, res) => res.json({
-  fileLimitMB:uploadLimit==='50mb'?50:5,
-  paymentConfig:{mpConfigured,pagbankConfigured:pb.configured,pagbankReady:pb.configured&&(pb.sandbox||liveEnabled),liveEnabled,pagbankEnvironment:pb.environment,methods:pb.accepted,...await paymentState()},
-  products: await all('SELECT id,name,category,price,type FROM products WHERE active=1'),
-  orders: await all('SELECT o.id,o.title,o.amount,o.method,o.status,o.created,u.email FROM orders o JOIN users u ON u.id=o.user_id ORDER BY o.id DESC LIMIT 100')
-}));
+async function adminOrders(req){
+  const page=pageNumber(req.query.page),size=25;
+  const status=['paid','pending','cancelled'].includes(req.query.status)?req.query.status:null;
+  const q=String(req.query.q||'').trim().slice(0,100).toLowerCase();
+  const clauses=[],args=[];
+  if(status){clauses.push('o.status=?');args.push(status);}
+  if(q){clauses.push("(LOWER(u.email) LIKE ? OR LOWER(o.title) LIKE ? OR CAST(o.id AS TEXT)=?)");args.push('%'+q+'%','%'+q+'%',q.replace(/^#/,''));}
+  const join=' FROM orders o JOIN users u ON u.id=o.user_id'+(clauses.length?' WHERE '+clauses.join(' AND '):'');
+  const total=Number((await one('SELECT COUNT(*) AS n'+join,...args)).n);
+  return {orders:await all('SELECT o.id,o.title,o.amount,o.method,o.status,o.created,u.email'+join+' ORDER BY o.id DESC LIMIT ? OFFSET ?',...args,size,(page-1)*size),page,pages:Math.max(1,Math.ceil(total/size)),total};
+}
+app.get('/api/admin',auth(true),async(req,res)=>{
+  const stats=await one("SELECT COUNT(*) AS orders,COUNT(*) FILTER (WHERE status='paid') AS paid,COUNT(*) FILTER (WHERE status='pending') AS pending,COALESCE(SUM(amount) FILTER (WHERE status='paid' AND product_id IS NOT NULL),0) AS sales,COALESCE(SUM(amount) FILTER (WHERE status='paid' AND method IN ('pix','pagbank')),0) AS received FROM orders");
+  const customerCount=Number((await one('SELECT COUNT(*) AS n FROM users')).n);
+  res.json({
+    fileLimitMB:uploadLimit==='50mb'?50:5,
+    paymentConfig:{mpConfigured,pagbankConfigured:pb.configured,pagbankReady:pb.configured&&(pb.sandbox||liveEnabled),liveEnabled,pagbankEnvironment:pb.environment,methods:pb.accepted,...await paymentState()},
+    stats:{...Object.fromEntries(Object.entries(stats).map(([k,v])=>[k,Number(v)])),customers:customerCount},
+    products:await all('SELECT id,name,category,price,type,description,active,content FROM products ORDER BY active DESC,id DESC LIMIT 3000'),
+    ...await adminOrders(req)
+  });
+});
+app.get('/api/admin/orders',auth(true),async(req,res)=>res.json(await adminOrders(req)));
+app.post('/api/admin/orders/:id/check',auth(true),limit('reconcile',35),async(req,res)=>{
+  const o=await one('SELECT * FROM orders WHERE id=?',validId(req.params.id));
+  if(!o)fail(404,'Pedido não encontrado.');
+  await checkOrder(o);
+  res.json({status:(await one('SELECT status FROM orders WHERE id=?',o.id)).status});
+});
 app.put('/api/admin/settings', auth(true), async (req, res) => {
-  const name = String(req.body?.name || '').trim().slice(0,100), contact = String(req.body?.contact || '').trim(), color = String(req.body?.color || '');
-  if ((contact && (!isHttps(contact) || contact.length > 300)) || !/^#[0-9a-f]{6}$/i.test(color)) fail(400,'Confira o link HTTPS e a cor');
-  for (const [k,v] of Object.entries({name,contact,color}))
+  const name = String(req.body?.name || '').trim().slice(0,100), contact = String(req.body?.contact || '').trim(), color = String(req.body?.color || ''), terms=String(req.body?.terms||'').trim(),privacy=String(req.body?.privacy||'').trim(),description=String(req.body?.description||'').trim().slice(0,300);
+  if ([contact,terms,privacy].some(v=>v&&(!isHttps(v)||v.length>500)) || !/^#[0-9a-f]{6}$/i.test(color)) fail(400,'Confira o link HTTPS e a cor');
+  for (const [k,v] of Object.entries({name,contact,color,terms,privacy,description}))
     await run('INSERT INTO settings VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v', k, v);
   res.json({ ok: true });
 });
@@ -288,19 +339,46 @@ function isHttps(value) {
   try { const u = new URL(value); return u.protocol === 'https:' && !!u.hostname && !u.username && !u.password; } catch { return false; }
 }
 async function validFile(value){try{return !!await storedFile(db,JSON.parse(value));}catch{return false;}}
-app.post('/api/admin/products', auth(true), async (req, res) => {
-  const body = req.body || {}, name = String(body.name || '').trim(), category = String(body.category || 'Geral').trim() || 'Geral', type = body.type, content = String(body.content || ''), cents = Math.round(Number(body.price) * 100);
-  if (!name || name.length>150 || category.length>100 || !Number.isInteger(cents) || cents<100 || cents>1000000 || !['link','file'].includes(type) || content.length>3000 || (type==='link' ? !isHttps(content) : !await validFile(content)))
-    fail(400,'Confira nome, preço (R$ 1 a R$ 10.000) e a entrega (link HTTPS ou arquivo enviado)');
-  await run('INSERT INTO products(name,category,price,type,content) VALUES(?,?,?,?,?)', name, category, cents, type, content);
-  res.json({ ok: true });
+function ownLink(value){
+  try {
+    const a=new URL(value);
+    return [pb.baseUrl,E.RENDER_EXTERNAL_URL].filter(Boolean).some(v=>new URL(v).origin===a.origin);
+  }catch{return false;}
+}
+async function validateProduct(body){
+  body=body||{};
+  const name=String(body.name||'').trim(),category=String(body.category||'Geral').trim()||'Geral',description=String(body.description||'').trim(),type=body.type,content=String(body.content||'').trim(),cents=Math.round(Number(body.price)*100);
+  if(!name||name.length>150||category.length>100||description.length>1500||!Number.isInteger(cents)||cents<100||cents>1000000||!['link','file'].includes(type)||content.length>3000||(type==='link'?!isHttps(content):!await validFile(content)))fail(400,'Confira nome, preço (R$ 1 a R$ 10.000) e a entrega (link HTTPS ou arquivo enviado).');
+  if(type==='link'&&ownLink(content))fail(400,'O link de entrega não pode apontar para a própria loja. Use o link real do produto ou envie um arquivo.');
+  return [name,category,cents,type,content,description];
+}
+app.post('/api/admin/products',auth(true),async(req,res)=>{
+  const v=await validateProduct(req.body);
+  const r=await run('INSERT INTO products(name,category,price,type,content,description) VALUES(?,?,?,?,?,?) RETURNING id',...v);
+  res.json({ok:true,id:r.lastInsertRowid});
 });
-app.delete('/api/admin/products/:id', auth(true), async (req, res) => { await run('UPDATE products SET active=0 WHERE id=?', Number(req.params.id)); res.json({ ok: true }); });
+app.put('/api/admin/products/:id',auth(true),async(req,res)=>{
+  const v=await validateProduct(req.body);
+  if(!(await run('UPDATE products SET name=?,category=?,price=?,type=?,content=?,description=? WHERE id=?',...v,validId(req.params.id))).changes)fail(404,'Produto não encontrado.');
+  res.json({ok:true});
+});
+app.patch('/api/admin/products/:id/active',auth(true),async(req,res)=>{
+  if(typeof req.body?.active!=='boolean')fail(400,'Estado inválido.');
+  const id=validId(req.params.id);
+  const p=await one('SELECT * FROM products WHERE id=?',id);
+  if(!p)fail(404,'Produto não encontrado.');
+  if(req.body.active&&p.type==='link'&&ownLink(p.content))fail(400,'Corrija primeiro o link de entrega.');
+  await run('UPDATE products SET active=? WHERE id=?',req.body.active?1:0,id);res.json({ok:true});
+});
+app.delete('/api/admin/products/:id',auth(true),async(req,res)=>{await run('UPDATE products SET active=0 WHERE id=?',validId(req.params.id));res.json({ok:true});});
+app.use('/api',(req,res)=>res.status(404).json({error:'Rota não encontrada.'}));
 
 app.use((err, req, res, next) => {
   if (!err.status) console.error("Erro interno:",err.code||err.name);
   if(res.headersSent)return next(err);
-  res.status(err.status || 500).json({ error: err.status ? err.message : 'Erro no servidor' });
+  const status=Number.isInteger(err.status)&&err.status>=400&&err.status<600?err.status:500;
+  const message=status===413?'Arquivo ou solicitação acima do limite.':status===400&&err.type==='entity.parse.failed'?'Dados inválidos.':status<500||err.status===502||err.status===503?err.message:'Erro no servidor';
+  res.status(status).json({error:message});
 });
 const server=app.listen(E.PORT || 3000, '0.0.0.0', () => console.log('Loja no ar na porta ' + (E.PORT || 3000)));
 for(const sig of ['SIGTERM','SIGINT'])process.once(sig,()=>{server.close(async()=>{await db.close();process.exit(0);});});

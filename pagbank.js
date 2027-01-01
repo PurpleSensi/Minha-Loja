@@ -28,7 +28,7 @@ async function request(route,body){
  let r;
  try{r=await fetch(apiBase+route,{method:body?'POST':'GET',redirect:'error',signal:AbortSignal.timeout(12000),headers:{Authorization:'Bearer '+token,Accept:'application/json',...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined});}
  catch{throw routeError(502,'PagBank indisponível. Tente novamente mais tarde.');}
- if(!r.ok){console.error('PagBank HTTP',r.status,route.split('?')[0].split('/').slice(0,2).join('/'));throw routeError(502,'PagBank não aceitou a operação. Verifique as configurações.');}
+ if(!r.ok){console.error('PagBank HTTP',r.status,route.split('?')[0].split('/').slice(0,2).join('/'));throw routeError(502,r.status===401?'PagBank recusou a autenticação. Confira se o token corresponde ao ambiente de teste ou produção.':r.status===403?'PagBank recusou o acesso. Confira as permissões e a homologação da conta.':'PagBank não aceitou a operação. Verifique as configurações.');}
  try{return await r.json();}catch{throw routeError(502,'Resposta inválida do PagBank.');}
 }
 export async function createCheckout({reference,title,amount,recharge}){
