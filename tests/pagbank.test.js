@@ -32,8 +32,8 @@ test('PagBank: checkout, assinatura, conferência de valor, isolamento, saldo e 
  const child=spawn(process.execPath,['server.js'],{env:{...process.env,NODE_ENV:'test',ADMIN_EMAIL:'admin@example.test',ADMIN_PASSWORD:'SenhaTeste-Longa-1234',APP_SECRET:'teste-local-segredo-0123456789abcdef',PAGBANK_TOKEN:token,PAGBANK_ENV:'sandbox',PAGBANK_API:'http://127.0.0.1:'+mock.address().port,PAGBANK_METHODS:'PIX,CREDIT_CARD,BOLETO',MP_ACCESS_TOKEN:'token-mp-ficticio',BASE_URL:'',RENDER_EXTERNAL_URL:'https://loja.example.test',PORT:'17846',LOJA_TEST_DB:dir},stdio:['ignore','pipe','pipe']});
  let logs='';child.stdout.on('data',x=>logs+=x);child.stderr.on('data',x=>logs+=x);
  async function req(url,{method='GET',body,bearer,headers={},raw}={}){
-  const r=await fetch(base+url,{method,headers:{...(bearer?{Authorization:'Bearer '+bearer}:{}),...(body||raw?{'Content-Type':'application/json'}:{}),...headers},body:raw??(body?JSON.stringify(body):undefined)});
-  return {status:r.status,data:await(r.headers.get('content-type')?.includes('application/json')?r.json():r.text())};
+  const r=await fetch(base+url,{method,headers:{'X-Loja-Request':'1',...(bearer?{Cookie:bearer}:{}),...(body||raw?{'Content-Type':'application/json'}:{}),...headers},body:raw??(body?JSON.stringify(body):undefined)});
+  const data=await(r.headers.get('content-type')?.includes('application/json')?r.json():r.text());const cookie=r.headers.getSetCookie().at(-1);if(cookie&&typeof data==='object'&&r.ok)data.token=cookie.split(';')[0];return {status:r.status,data};
  }
  const pub=()=>req('/api/store');
  const admin=(url,body,bearer,method='POST')=>req(url,{method,body,bearer});
@@ -54,7 +54,10 @@ test('PagBank: checkout, assinatura, conferência de valor, isolamento, saldo e 
   assert.equal((await admin('/api/admin/payments',{pagbank:false,mercadopago:false},u,'PUT')).status,401);
   assert.equal((await admin('/api/admin/products',{name:'Produto',category:'Digital',price:5,type:'link',content:'https://example.test/arquivo'},a)).status,200);
   const p=(await pub()).data.products[0];
-  let order=await admin('/api/orders',{productId:p.id,method:'pagbank'},u);
+  assert.equal((await admin('/api/admin/products',{name:'Link incorreto',category:'Digital',price:5,type:'link',content:'https://loja.example.test/'},a)).status,400);
+  const first={productId:p.id,method:'pagbank',requestId:crypto.randomUUID()};
+  let order=await admin('/api/orders',first,u);
+  const duplicate=await admin('/api/orders',first,u);assert.equal(duplicate.status,200);assert.equal(duplicate.data.orderId,order.data.orderId);assert.equal(checkouts.size,1);
   assert.equal(order.status,200);assert.match(order.data.checkoutUrl,/pagbank\.com\.br/);
   const c=checkouts.get('CHEC_1');assert.equal(c.items[0].unit_amount,500);assert.deepEqual(c.payment_methods.map(m=>m.type),['PIX','CREDIT_CARD','BOLETO']);assert.deepEqual(c.payment_notification_urls,['https://loja.example.test/api/pagbank/webhook']);
   let x=remote(c,{status:'WAITING'});
@@ -78,7 +81,7 @@ test('PagBank: checkout, assinatura, conferência de valor, isolamento, saldo e 
   assert.equal((await webhook(x,true)).status,200);
   m=(await req('/api/me',{bearer:u})).data;assert.equal(m.balance,0);
   x=remote(c2,{id:'ORDE_2',chargeId:'CHAR_2',type:'PIX'});
-  assert.equal((await webhook(x,true)).status,200);assert.equal((await webhook(x,true)).status,200);
+  const repeated=await Promise.all([webhook(x,true),webhook(x,true),webhook(x,true)]);assert.ok(repeated.every(r=>r.status===200));
   m=(await req('/api/me',{bearer:u})).data;assert.equal(m.balance,1000);
   // Reconsulta do checkout recupera a confirmação quando não chega webhook.
   order=await admin('/api/orders',{productId:p.id,method:'pagbank'},u);
