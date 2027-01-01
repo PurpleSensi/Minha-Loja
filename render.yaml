@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: minha-loja-v4
+    name: minhalojastore
     runtime: node
     plan: free
     buildCommand: npm ci --omit=dev
